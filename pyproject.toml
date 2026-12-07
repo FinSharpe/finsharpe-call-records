@@ -1,7 +1,7 @@
 [project]
 name = "finsharpe-call-records"
-version = "0.1.1"
-description = "Call Record emission for FinSharpe MCP providers"
+version = "0.2.0"
+description = "Call Record emission and per-grant call limits for FinSharpe MCP providers"
 readme = "README.md"
 # Deliberately the lowest floor any provider declares. This library's whole job
 # is to install into all of them; a floor above tradekit's own >=3.10 made the

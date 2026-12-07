@@ -50,11 +50,14 @@ class Outcome(str, Enum):
     ``FAILED`` is a tool-level error the caller was told about (FastMCP's
     ``ToolError``); ``ERROR`` is an unhandled exception. The distinction is what
     separates a caller probing the surface from one using it.
+    ``RATE_LIMITED`` is a call refused by a per-grant limit before the tool
+    ran.
     """
 
     SUCCESS = "success"
     FAILED = "failed"
     ERROR = "error"
+    RATE_LIMITED = "rate_limited"
 
 
 class CallRecord(BaseModel):
@@ -91,3 +94,9 @@ class CallRecord(BaseModel):
 
     duration_ms: float
     outcome: Outcome
+
+    rate_limit: str | None = None
+    """The per-grant limit this call was over (``per_minute`` or ``per_day``),
+    or None. Set in shadow mode too, where ``outcome`` is whatever the call that
+    still ran produced; with enforcement on, ``outcome`` is ``rate_limited``.
+    Additive: an older sink keeps it as an unknown field."""

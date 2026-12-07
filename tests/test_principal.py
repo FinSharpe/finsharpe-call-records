@@ -7,39 +7,9 @@ impossibly heavy Grant-Holder.
 
 from __future__ import annotations
 
-from typing import Any
-
-import pytest
-from fastmcp.server.auth.auth import AccessToken
-
 from finsharpe_call_records import PrincipalType, principal_from_claims
 
 from .conftest import drain
-
-
-@pytest.fixture
-def as_principal(monkeypatch):
-    """Make every call in the test look like it carried a given set of claims.
-
-    Substitutes a real ``AccessToken`` rather than a stand-in, because FastMCP
-    itself reads this token for things unrelated to telemetry.
-    """
-    import fastmcp.server.dependencies as deps
-
-    def _apply(claims: dict[str, Any] | None):
-        token = (
-            AccessToken(
-                token="verified-elsewhere",
-                client_id=claims.get("client_id", ""),
-                scopes=["tradekit:use"],
-                claims=claims,
-            )
-            if claims is not None
-            else None
-        )
-        monkeypatch.setattr(deps, "get_access_token", lambda: token)
-
-    return _apply
 
 
 GRANT_HOLDER_CLAIMS = {

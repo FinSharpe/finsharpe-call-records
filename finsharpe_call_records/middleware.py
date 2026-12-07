@@ -1,16 +1,19 @@
-"""FastMCP middleware that emits one Call Record per tool call.
+"""FastMCP middleware that emits one Call Record per tool call, and applies
+per-grant call limits before the tool runs.
 
-The whole surface of this library is emission. There is deliberately no
-sampling, no Usage Signature computation, no Allowance checking and no
-retention policy here: those change often and per-provider, while the record
-format must not. A provider adopts telemetry by adding a dependency and calling
+There is deliberately no sampling, no Usage Signature computation, no Allowance
+checking and no retention policy here: those change often and per-provider,
+while the record format must not. The one decision on the request path is the
+per-grant call limit (see :mod:`finsharpe_call_records.rate_limit`). It lives in
+this middleware rather than a second one so that a refused call always produces
+its ``rate_limited`` record, whatever order a provider registers middleware in.
+A provider adopts both by adding a dependency and calling
 :func:`install_call_records` once.
 
 **Emission is fire-and-forget.** The record is built after the tool has already
 returned and handed to a background task that is never awaited. A sink that is
 slow, erroring, or unreachable therefore cannot fail, delay, or alter a tool
-call — which is safe precisely because ADR-0006 puts no decision on the request
-path.
+call.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
 from finsharpe_call_records.principal import Principal, principal_from_claims
+from finsharpe_call_records.rate_limit import ALLOWED, Decision, RateLimiter
 from finsharpe_call_records.record import (
     CALL_RECORD_FORMAT_VERSION,
     CallRecord,
@@ -40,6 +44,20 @@ logger = logging.getLogger("finsharpe.call_records")
 DEFAULT_MAX_IN_FLIGHT = 512
 
 
+class RateLimitedError(ToolError):
+    """A call refused by a per-grant limit.
+
+    A ``ToolError``, so the caller gets an ordinary tool result with
+    ``isError`` set and this text in it. Never an HTTP 401 or 403: those make
+    Claude and ChatGPT re-run OAuth, which reads to the user as being logged
+    out.
+    """
+
+    def __init__(self, decision: Decision) -> None:
+        super().__init__(decision.message())
+        self.decision = decision
+
+
 class CallRecordMiddleware(Middleware):
     """Emit a Call Record for every ``tools/call`` on this server."""
 
@@ -49,9 +67,11 @@ class CallRecordMiddleware(Middleware):
         provider: str,
         sink: CallRecordSink,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.provider = provider
         self.sink = sink
+        self.rate_limiter = rate_limiter
         self.max_in_flight = max_in_flight
         self._in_flight: set[asyncio.Task[None]] = set()
         self._dropped = 0
@@ -68,18 +88,35 @@ class CallRecordMiddleware(Middleware):
         # library must install into every provider (see record.py).
         started_at = datetime.now(timezone.utc)
         clock = time.perf_counter()
+        principal = _current_principal()
+
+        breached: str | None = None
+        if self.rate_limiter is not None:
+            try:
+                decision = self.rate_limiter.check(principal)
+            except Exception:
+                # A limiter bug must not take tool calls down with it.
+                logger.exception("Rate limit check failed; allowing the call")
+                decision = ALLOWED
+            if decision.breached is not None:
+                breached = decision.breached.value
+            if decision.refused:
+                self._emit(
+                    context, started_at, clock, Outcome.RATE_LIMITED, principal, breached
+                )
+                raise RateLimitedError(decision)
 
         try:
             result = await call_next(context)
         except ToolError:
             # The caller was handed an error they can read and react to.
-            self._emit(context, started_at, clock, Outcome.FAILED)
+            self._emit(context, started_at, clock, Outcome.FAILED, principal, breached)
             raise
         except Exception:
-            self._emit(context, started_at, clock, Outcome.ERROR)
+            self._emit(context, started_at, clock, Outcome.ERROR, principal, breached)
             raise
 
-        self._emit(context, started_at, clock, Outcome.SUCCESS)
+        self._emit(context, started_at, clock, Outcome.SUCCESS, principal, breached)
         return result
 
     # -- emission ----------------------------------------------------------
@@ -90,10 +127,14 @@ class CallRecordMiddleware(Middleware):
         started_at: datetime,
         clock: float,
         outcome: Outcome,
+        principal: Principal,
+        rate_limit: str | None,
     ) -> None:
         """Build and schedule a record. Never raises; never blocks."""
         try:
-            record = self._build(context, started_at, clock, outcome)
+            record = self._build(
+                context, started_at, clock, outcome, principal, rate_limit
+            )
         except Exception:
             logger.exception("Failed to build a Call Record; dropping it")
             return
@@ -111,6 +152,8 @@ class CallRecordMiddleware(Middleware):
         started_at: datetime,
         clock: float,
         outcome: Outcome,
+        principal: Principal,
+        rate_limit: str | None,
     ) -> CallRecord:
         message = context.message
         arguments = getattr(message, "arguments", None)
@@ -122,7 +165,8 @@ class CallRecordMiddleware(Middleware):
             arguments=dict(arguments) if arguments else {},
             duration_ms=(time.perf_counter() - clock) * 1000,
             outcome=outcome,
-            **_principal_fields(_current_principal()),
+            rate_limit=rate_limit,
+            **_principal_fields(principal),
         )
 
     def _schedule(self, record: CallRecord) -> None:

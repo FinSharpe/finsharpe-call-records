@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fastmcp import Client, FastMCP
+from fastmcp.server.auth.auth import AccessToken
 
 from finsharpe_call_records import CallRecord, install_call_records
 
@@ -82,3 +83,28 @@ def server(sink: FakeSink) -> FastMCP:
 async def client(server: FastMCP):
     async with Client(server) as c:
         yield c
+
+
+@pytest.fixture
+def as_principal(monkeypatch):
+    """Make every call in the test look like it carried a given set of claims.
+
+    Substitutes a real ``AccessToken`` rather than a stand-in, because FastMCP
+    itself reads this token for things unrelated to telemetry.
+    """
+    import fastmcp.server.dependencies as deps
+
+    def _apply(claims: dict[str, Any] | None):
+        token = (
+            AccessToken(
+                token="verified-elsewhere",
+                client_id=claims.get("client_id", ""),
+                scopes=["tradekit:use"],
+                claims=claims,
+            )
+            if claims is not None
+            else None
+        )
+        monkeypatch.setattr(deps, "get_access_token", lambda: token)
+
+    return _apply
