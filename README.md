@@ -1,6 +1,6 @@
 # finsharpe-call-records
 
-Call Record emission for FinSharpe MCP providers.
+Call Record emission and per-grant call limits for FinSharpe MCP providers.
 
 A **Call Record** is one observation of a single tool invocation at a provider,
 attributed to the principal that made it. Records are the evidence a **Usage
@@ -9,8 +9,9 @@ Authorization Server runs when it mints a token.
 
 ## Scope
 
-Emission and nothing else. No sampling, no Usage Signature computation, no
-limit checking, no retention. Those change often and per-provider; the record
+Emission, plus one request-path check every provider shares: per-grant call
+limits (see [Per-grant call limits](#per-grant-call-limits)). No sampling, no
+Usage Signature computation, no Allowance checking, no retention. Those change often and per-provider; the record
 format must not. Keeping this surface minimal is what makes providers
 independently deployable and what makes adding the sixth MCP cheap.
 
@@ -90,13 +91,57 @@ def test_server_emits_call_records():
 | `CALL_RECORDS_TIMEOUT_SECONDS` | `2.0` | Per-delivery HTTP timeout. |
 | `CALL_RECORDS_MAX_IN_FLIGHT` | `512` | Undelivered records held before dropping. |
 
+## Per-grant call limits
+
+`install_call_records` also limits each Grant-Holder connection, keyed on the
+token's `grant_id`:
+
+- **per minute:** at most 120 calls in any rolling 60 seconds;
+- **per day:** at most 2,000 calls per calendar day in India time, resetting at
+  midnight IST (UTC+05:30).
+
+Never limited: the Service Identity (`principal_type="service_identity"`: the
+Orchestrator, Bigul, WealthTick), calls with no verified token, tokens with no
+`grant_id`, and grants listed in `MCP_RATE_LIMIT_EXEMPT_GRANTS`. A refused call
+does not count against either limit.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_RATE_LIMIT_ENFORCED` | `true` | `false` is shadow mode: nothing is refused, breaches are logged and recorded. |
+| `MCP_RATE_LIMIT_PER_MINUTE` | `120` | Calls per grant per rolling 60 s. `0` turns this limit off. |
+| `MCP_RATE_LIMIT_PER_DAY` | `2000` | Calls per grant per IST day. `0` turns this limit off. |
+| `MCP_RATE_LIMIT_EXEMPT_GRANTS` | *(empty)* | Comma-separated `grant_id`s that are never limited. |
+
+A refused call is an ordinary MCP tool error (`isError: true`), never an HTTP
+401 or 403, which would make Claude or ChatGPT re-run OAuth and feel like a
+logout. The text says which limit and when it resets:
+
+> Rate limit reached: this connection is limited to 120 tool calls per minute. Try again in 23 seconds.
+
+> Daily limit reached: this connection is limited to 2,000 tool calls per day. The limit resets at midnight India time (00:00 IST), in 5 h 15 min.
+
+It still produces a Call Record, with `outcome="rate_limited"` and
+`rate_limit` set to `per_minute` or `per_day`. In shadow mode the call runs, its
+record keeps its real outcome, and `rate_limit` names the limit it would have
+broken.
+
+**Counters are in process memory, per FastMCP server instance**, following
+finsharpe-agents ADR-0007. In v1 that makes limits per MCP server: tradekit,
+filings and opstra each count separately, as do the quant portfolio and
+backtest servers. tradekit carries almost all traffic, so that is where the
+limits bite. Counters reset on deploy, and running two replicas of one MCP
+silently doubles its limits. Memory is bounded by grants active today: a grant
+is dropped once its minute window is empty and its count is from a previous IST
+day.
+
 ## Fire-and-forget
 
 A sink that is slow, erroring, or unreachable must never fail, delay, or alter
-a tool call. The record is built after the tool has already returned and handed
+a tool call. The record is built after the tool has already returned (or was
+refused) and handed
 to a background task that is never awaited; when the backlog reaches
-`CALL_RECORDS_MAX_IN_FLIGHT` records are dropped rather than queued. This is
-safe precisely because ADR-0006 puts no decision on the request path.
+`CALL_RECORDS_MAX_IN_FLIGHT` records are dropped rather than queued. The limit
+check never touches the sink: it reads only in-memory counters.
 
 ## The wire contract
 
@@ -121,7 +166,8 @@ so several library versions are always live at once:
 | `tool_name` | Tool invoked |
 | `arguments` | Arguments as passed |
 | `duration_ms` | How long the call took |
-| `outcome` | `success` \| `failed` \| `error` |
+| `outcome` | `success` \| `failed` \| `error` \| `rate_limited` |
+| `rate_limit` | `per_minute` \| `per_day` \| null: the limit this call was over (set in shadow mode too) |
 
 `principal_type` is recorded, never inferred. Orchestrator Access reaches
 providers under the **Service Identity** and is metered upstream as **Credits**;

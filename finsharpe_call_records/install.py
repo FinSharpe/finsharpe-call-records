@@ -8,6 +8,9 @@ module-level FastMCP server::
     mcp = FastMCP("tradekit", ...)
     install_call_records(mcp, provider="tradekit")
 
+That also applies the per-grant call limits (``MCP_RATE_LIMIT_*``, see
+:mod:`finsharpe_call_records.rate_limit`).
+
 Configuration is read from the environment so that adding a provider is a code
 change in one place and a deployment change in another.
 """
@@ -27,6 +30,7 @@ from finsharpe_call_records.sink import (
     HttpCallRecordSink,
     NullSink,
 )
+from finsharpe_call_records.rate_limit import RateLimiter
 
 logger = logging.getLogger("finsharpe.call_records")
 
@@ -68,8 +72,13 @@ def install_call_records(
     *,
     provider: str,
     sink: CallRecordSink | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> CallRecordMiddleware:
     """Register :class:`CallRecordMiddleware` on ``server`` and return it.
+
+    The middleware also applies per-grant call limits, built from the
+    ``MCP_RATE_LIMIT_*`` environment unless ``rate_limiter`` is given. Each
+    call of this function gets its own counters, so limits are per server.
 
     Registration is unconditional. A provider with no sink configured still
     carries the middleware and emits into a :class:`NullSink`, so "does this
@@ -81,6 +90,7 @@ def install_call_records(
         provider=provider,
         sink=sink if sink is not None else sink_from_env(),
         max_in_flight=_int_env(MAX_IN_FLIGHT_ENV, DEFAULT_MAX_IN_FLIGHT),
+        rate_limiter=rate_limiter if rate_limiter is not None else RateLimiter.from_env(),
     )
     server.add_middleware(middleware)
     logger.info("Call Record emission registered for provider '%s'", provider)
