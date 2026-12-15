@@ -1,6 +1,6 @@
 [project]
 name = "finsharpe-call-records"
-version = "0.2.0"
+version = "0.2.1"
 description = "Call Record emission and per-grant call limits for FinSharpe MCP providers"
 readme = "README.md"
 # Deliberately the lowest floor any provider declares. This library's whole job
@@ -18,7 +18,14 @@ dependencies = [
     # `finsharpe-agents/libs/tradekit`. The providers are held below fastmcp 4
     # together so the ecosystem crosses that major in one deliberate move rather
     # than one image build at a time.
-    "fastmcp>=3.2.4,<4",
+    # CEILING RAISED (Dec 2026): this library touches only ToolError, the
+    # middleware interface and get_access_token, all unchanged in fastmcp 4.x,
+    # and never imports RequestContext. Its suite passes on 3.4.x and on 4.2.x
+    # with mcp 2.x, so the range now spans both majors. That moves no provider:
+    # each pins its own fastmcp, and crossing the major stays a deliberate,
+    # per-provider decision. The 3.x floor stays so providers on 3.x resolve
+    # unchanged.
+    "fastmcp>=3.2.4,<5",
     "httpx>=0.27",
     "pydantic>=2.7",
 ]

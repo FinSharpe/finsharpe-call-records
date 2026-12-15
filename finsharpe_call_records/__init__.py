@@ -54,4 +54,4 @@ __all__ = [
     "sink_from_env",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
